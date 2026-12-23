@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flora</title>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;1,500&display=swap" rel="stylesheet">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#101a16;color:#fff;
+    font-family:"Cormorant Garamond",Georgia,serif}
+  /* Three stacked layers: video, 3D canvas, 2D skeleton canvas */
+  video,canvas{position:fixed;inset:0;width:100%;height:100%}
+  video{object-fit:cover;transform:scaleX(-1)}   /* mirrored selfie view */
+  .ui{position:fixed;pointer-events:none;text-shadow:0 1px 8px #000a}
+  #brand{top:18px;left:22px;font-size:24px;letter-spacing:.3em}
+  #stats{top:22px;right:22px;font-size:18px}
+  #title{bottom:72px;width:100%;text-align:center}
+  #name{font-style:italic;font-size:clamp(40px,6vw,68px);line-height:1}
+  #latin{font-size:15px;letter-spacing:.4em;margin-top:4px}
+  #pills{bottom:20px;width:100%;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+  #pills span{padding:6px 14px;border:1px solid #fff6;border-radius:99px;background:#0006;
+    font-size:16px;transition:.2s}
+  #pills span.on{background:#ff4fa3;border-color:#ff9ccb;box-shadow:0 0 18px #ff4fa3}
+  #msg{top:70px;left:50%;transform:translateX(-50%);padding:8px 18px;border-radius:12px;
+    background:#000b;font-size:19px;text-align:center;width:max-content;max-width:85vw}
+  #msg:empty{display:none}
+  video{filter:brightness(.5) saturate(.75)}
+  #shade{position:fixed;inset:0;background:radial-gradient(circle,transparent 35%,#0a0614e6)}
+  #name{background:linear-gradient(90deg,#fff,#ffb3d9,#c7b3ff);-webkit-background-clip:text;
+    background-clip:text;color:transparent;text-shadow:none;padding:0 .15em}
+  #pills{gap:10px}
+  #pills span,#train{border-radius:14px;background:#ffffff14;border:1px solid #ffffff38;
+    backdrop-filter:blur(12px)}
+  #pills span.on{background:#ff4fa3cc;transform:translateY(-5px)}
+  #list{left:22px;top:38%;font-size:20px;line-height:1.9;font-style:italic}
+  #list div{opacity:.45;border-left:2px solid #fff4;padding-left:12px;transition:.3s}
+  #list div.on{opacity:1;border-color:#ff4fa3;padding-left:22px}
+  #train{position:fixed;right:22px;top:58px;padding:8px 14px;color:#fff;font-size:17px;
+    font-family:inherit;cursor:pointer}
+  @media(max-width:700px){#list{display:none}}
+</style>
+</head>
+<body>
+<video id="video" autoplay playsinline muted></video>
+<div id="shade"></div>
+<canvas id="three"></canvas>
+<canvas id="overlay"></canvas>
+<div class="ui" id="brand">FLORA</div>
+<div class="ui" id="stats"></div>
+<div class="ui" id="list"></div>
+<button id="train">Train next gesture (T)</button>
+<div class="ui" id="msg">Loading…</div>
+<div class="ui" id="title"><div id="name"></div><div id="latin"></div></div>
+<div class="ui" id="pills">
+  <span id="p-frame">Right hand: frame and resize</span>
+  <span id="p-fist">Left fist: scatter</span>
+  <span id="p-open">Left palm: bloom</span>
+  <span id="p-ok">Left OK or your pose: next flower</span>
+</div>
+
+<script type="module">
+// ===== 1. SETTINGS (tune these) =====
+const CFG = {
+  swapHands: true,   // raw (unmirrored) video usually gives swapped labels. Press S to flip.
+  okPinch: 0.35,     // thumb-index gap / palm length. Higher = easier OK sign
+  extended: 1.15,    // finger is "open" if tip is this much farther from wrist than its middle joint
+  holdFrames: 4,     // frames a gesture must stay stable before it counts
+  trainMatch: 0.18,  // how close your hand must be to the trained pose (higher = easier)
+  okCooldown: 1200,  // ms between flower changes
+  openMin: 1.0,      // openness of a closed right hand
+  openMax: 1.9,      // openness of a spread right hand
+  sizeMin: 0.8,      // flower size as a multiple of palm length
+  sizeMax: 2.1,
+  smoothMin: 0.3,    // smoothing when still (lower = steadier, more lag)
+  smoothGain: 0.012  // how quickly smoothing relaxes when the hand moves
+};
+const VER = '0.10.14';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const $ = id => document.getElementById(id);
+const video = $('video'), overlay = $('overlay'), g = overlay.getContext('2d');
+const say = text => { if ($('msg').textContent !== text) $('msg').textContent = text; };
+
+let THREE, renderer, scene, camera, flower, landmarker;
+let W = innerWidth, H = innerHeight;
+
+// ===== 2. FLOWER DATA =====
+// layers: [petalCount, tiltFromUpright (radians), distanceFromCentre, scale]
+// shape(u): petal half-width profile from base (u=0) to tip (u=1)
+const S = Math.sin, PI = Math.PI;
+const FLOWERS = [
+  { name:'Rose', latin:'ROSA', len:.8, wid:.8, cup:.28, curl:.18, c1:0x6e0020, c2:0xff3d6e, y:0, center:0x8c0a2c, cr:.09,
+    shape:u => Math.pow(S(PI*(u*.68+.04)), .6),
+    layers:[[3,.1,.03,.5],[5,.35,.07,.68],[6,.65,.1,.84],[7,1.05,.13,1]] },
+  { name:'Sunflower', latin:'HELIANTHUS', len:.65, wid:.22, cup:.3, curl:.08, c1:0xe07b00, c2:0xffe135, y:.15, center:0x4a2608, cr:.36,
+    shape:u => Math.pow(S(PI*(u*.94+.04)), .8),
+    layers:[[20,1.5,.32,1],[20,1.3,.3,.86]] },
+  { name:'Tulip', latin:'TULIPA', len:1, wid:.82, cup:.42, curl:-.08, c1:0xffd36b, c2:0xf0386b, y:-.2, center:0x54621f, cr:.07,
+    shape:u => Math.pow(S(PI*(u*.9+.05)), .6),
+    layers:[[3,.3,.15,1],[3,.18,.1,.96]] },
+  { name:'Lotus', latin:'NELUMBO', len:.9, wid:.46, cup:.35, curl:-.1, c1:0xfff1f4, c2:0xff5fa8, y:-.05, center:0xf2c230, cr:.19,
+    shape:u => S(PI*Math.pow(u*.96+.02, .8)),
+    layers:[[9,1.3,.14,1],[8,.9,.11,.9],[6,.45,.08,.72]] },
+  { name:'Daisy', latin:'BELLIS', len:.75, wid:.16, cup:.2, curl:.06, c1:0xf4f0d8, c2:0xffffff, y:.15, center:0xffc400, cr:.25,
+    shape:u => Math.min(1, u*3+.3) * Math.sqrt(1 - Math.pow(u, 6)),
+    layers:[[24,1.55,.18,1],[18,1.4,.17,.88]] }
+];
+
+// ===== 3. PROCEDURAL GEOMETRY =====
+// Bend a flat grid into a petal: width from shape(u), cupped sideways, curled at the tip.
+function petalGeometry(len, wid, cup, curl, shape, c1, c2) {
+  const geo = new THREE.PlaneGeometry(1, 1, 8, 12);
+  const pos = geo.attributes.position, colors = [];
+  const a = new THREE.Color(c1), b = new THREE.Color(c2), c = new THREE.Color();
+  for (let i = 0; i < pos.count; i++) {
+    const v = pos.getX(i) * 2;       // -1..1 across
+    const u = pos.getY(i) + .5;      //  0..1 along
+    const w = shape(u);
+    pos.setXYZ(i, v * w * wid / 2, u * len, -cup * v * v * w * wid / 2 + curl * u * u * len + Math.sin(u * 9 + v * 4) * .018 * v * v);
+    c.lerpColors(a, b, Math.min(1, u * 1.2));
+    colors.push(c.r, c.g, c.b);
+  }
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+const matte = opts => new THREE.MeshStandardMaterial({ roughness:.65, side:THREE.DoubleSide, ...opts });
+
+// Paint soft veins fanning out from the petal base (multiplied with the petal colour)
+function veinTexture() {
+  const c = document.createElement('canvas'); c.width = 128; c.height = 256;
+  const x = c.getContext('2d');
+  const shade = x.createLinearGradient(0, 256, 0, 0);
+  shade.addColorStop(0, '#999'); shade.addColorStop(.5, '#fff');
+  x.fillStyle = shade; x.fillRect(0, 0, 128, 256);
+  x.strokeStyle = 'rgba(90,30,50,.22)';
+  for (let i = 0; i <= 14; i++) {
+    x.beginPath(); x.moveTo(64, 256);
+    x.quadraticCurveTo(i * 9.14, 150, 20 + i * 6.3, 10 + Math.random() * 50); x.stroke();
+  }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+function halo(color) {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const x = c.getContext('2d'), r = x.createRadialGradient(64,64,0,64,64,64);
+  r.addColorStop(0, '#fff'); r.addColorStop(1, '#0000');
+  x.fillStyle = r; x.fillRect(0,0,128,128);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map:new THREE.CanvasTexture(c), color,
+    transparent:true, opacity:.3, depthWrite:false, blending:THREE.AdditiveBlending }));
+  s.scale.setScalar(3.4); return s;
+}
+let veins, petals = [], dust, scattered = false, index = 0;
+
+function buildFlower(i) {
+  const f = FLOWERS[i];
+  if (flower) {   // free GPU memory of the old flower
+    scene.remove(flower);
+    flower.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); });
+  }
+  flower = new THREE.Group();
+  petals = [];
+  const head = new THREE.Group();
+  head.position.y = f.y;
+  head.rotation.x = i === 2 ? .2 : .65;   // tip the bloom toward the viewer
+  flower.add(head);
+
+  f.layers.forEach(([count, tilt, radius, scale], layer) => {
+    const geo = petalGeometry(f.len * scale, f.wid * scale, f.cup, f.curl, f.shape, f.c1, f.c2);
+    for (let k = 0; k < count; k++) {
+      const angle = (k + layer * .5) / count * PI * 2;
+      const pivot = new THREE.Group();      // spins the petal around the flower axis
+      pivot.rotation.y = angle;
+      const mesh = new THREE.Mesh(geo, matte({ vertexColors:true, transparent:true,
+        map:(veins ||= veinTexture()), roughness:.48, emissive:f.c2, emissiveIntensity:.08 }));
+      // Small random differences stop the petals looking stamped out
+      mesh.scale.setScalar(.92 + Math.random() * .16);
+      const lean = tilt + (Math.random() - .5) * .12;
+      mesh.position.set(0, layer * .012, radius);
+      mesh.rotation.x = lean;
+      pivot.add(mesh); head.add(pivot);
+      petals.push({ mesh, home: mesh.position.clone(), tilt: lean,
+        delay: Math.random() * .35,
+        fly: new THREE.Vector3((Math.random()-.5)*2, .3 + Math.random()*1.4, .6 + Math.random()*1.6),
+        spin: (Math.random()-.5) * 9 });
+    }
+  });
+
+  // Centre disc, plus seed bumps arranged in a golden-angle spiral
+  const disc = new THREE.Mesh(new THREE.SphereGeometry(f.cr, 24, 16), matte({ color:f.center }));
+  disc.scale.y = .5; disc.position.y = .05; head.add(disc);
+  const seedGeo = new THREE.SphereGeometry(f.cr * .09, 6, 4), seedMat = matte({ color:f.center });
+  seedMat.color.offsetHSL(0, 0, .12);
+  const seeds = i === 1 ? 220 : 70;
+  for (let n = 1; n < seeds; n++) {
+    const r = Math.sqrt(n / seeds) * f.cr * .95, a = n * 2.39996;
+    const seed = new THREE.Mesh(seedGeo, seedMat);
+    seed.position.set(Math.cos(a)*r, .05 + .5*Math.sqrt(f.cr*f.cr - r*r), Math.sin(a)*r);
+    head.add(seed);
+  }
+
+  // Sepals under the bloom, and a soft glow behind it
+  const sepalGeo = petalGeometry(.34, .14, .3, .15, u => S(PI*u), 0x2c5a22, 0x6fae45);
+  for (let k = 0; k < 6; k++) {
+    const pivot = new THREE.Group(); pivot.rotation.y = k / 6 * PI * 2;
+    const sepal = new THREE.Mesh(sepalGeo, matte({ vertexColors:true }));
+    sepal.rotation.x = 1.9; pivot.add(sepal); head.add(pivot);
+  }
+  const glow = halo(f.c2); glow.position.y = f.y + .2; flower.add(glow);
+
+  // Stem and two leaves
+  const curve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, -1.05, 0), new THREE.Vector3(.07, -.55, 0), new THREE.Vector3(0, f.y, 0)]);
+  flower.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 20, .035, 8), matte({ color:0x3f7d32 })));
+  const leafGeo = petalGeometry(.6, .28, .3, .25, u => S(PI*u), 0x25561f, 0x76b947);
+  [1, -1].forEach(side => {
+    const leaf = new THREE.Mesh(leafGeo, matte({ vertexColors:true }));
+    leaf.position.set(.04, side > 0 ? -.75 : -.55, 0);
+    leaf.rotation.set(.25, 0, -side * 1.05);
+    flower.add(leaf);
+  });
+
+  // Wireframe cage with corner dots
+  const box = new THREE.BoxGeometry(2, 2.3, 2);
+  flower.add(new THREE.LineSegments(new THREE.EdgesGeometry(box),
+    new THREE.LineBasicMaterial({ color:0xffffff, transparent:true, opacity:.7 })));
+  const dotGeo = new THREE.SphereGeometry(.028, 8, 6), dotMat = new THREE.MeshBasicMaterial();
+  for (const x of [-1,1]) for (const y of [-1.15,1.15]) for (const z of [-1,1]) {
+    const dot = new THREE.Mesh(dotGeo, dotMat);
+    dot.position.set(x, y, z); flower.add(dot);
+  }
+  box.dispose();
+
+  // Pollen dust: a burst of points that follows the scatter progress
+  const dirs = Array.from({ length:150 }, () =>
+    new THREE.Vector3().randomDirection().multiplyScalar(.4 + Math.random()*1.4));
+  const dustGeo = new THREE.BufferGeometry().setFromPoints(dirs);
+  dust = new THREE.Points(dustGeo, new THREE.PointsMaterial({
+    color:f.c2, size:4, sizeAttenuation:false, transparent:true, opacity:0 }));
+  flower.add(dust);
+  scene.add(flower);
+
+  $('list').innerHTML = FLOWERS.map((x, n) =>
+    `<div class="${n === i ? 'on' : ''}">${x.name}</div>`).join('');
+  $('name').textContent = f.name;
+  $('latin').textContent = `${f.latin} · ${i+1} / ${FLOWERS.length}`;
+}
+
+// scatter: 0 = in bloom, 1 = fully blown away. Reversing it brings petals home.
+let scatter = 0;
+function animatePetals(dt) {
+  scatter = Math.min(1, Math.max(0, scatter + (scattered ? dt / 1.6 : -dt / 1.3)));
+  for (const p of petals) {
+    const t = Math.min(1, Math.max(0, (scatter - p.delay) / (1 - p.delay)));
+    const e = t * t * (3 - 2 * t);   // smoothstep easing
+    p.mesh.position.copy(p.home).addScaledVector(p.fly, e * 1.5);
+    p.mesh.position.x += S(t * 9 + p.spin) * .2 * e;   // flutter
+    p.mesh.rotation.set(p.tilt + p.spin * e, p.spin * e * .6, 0);
+    p.mesh.material.opacity = 1 - e;
+    p.mesh.visible = e < .99;
+  }
+  dust.scale.setScalar(.3 + scatter * 1.6);
+  dust.material.opacity = S(scatter * PI);
+}
+
+// ===== 4. HANDS: mapping, smoothing, gestures =====
+// Map a normalised video point to screen pixels, matching object-fit:cover AND the mirror.
+function toScreen(p) {
+  const s = Math.max(W / video.videoWidth, H / video.videoHeight);
+  const w = video.videoWidth * s, h = video.videoHeight * s;
+  return { x: W - ((W - w) / 2 + p.x * w), y: (H - h) / 2 + p.y * h };
+}
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, (a.z || 0) - (b.z || 0));
+
+const hands = { Left:null, Right:null };   // smoothed screen points + world points
+function readHands(result) {
+  const seen = {};
+  result.landmarks.forEach((lm, i) => {
+    let side = result.handedness[i][0].categoryName;
+    if (CFG.swapHands) side = side === 'Left' ? 'Right' : 'Left';
+    if (seen[side]) side = side === 'Left' ? 'Right' : 'Left';   // never overwrite a hand
+    const old = hands[side];
+    const pts = lm.map((p, j) => {
+      const n = toScreen(p);
+      if (!old) return n;
+      const o = old.pts[j];
+      // Adaptive smoothing: steady when still, responsive when moving fast
+      const a = Math.min(.85, CFG.smoothMin + Math.hypot(n.x-o.x, n.y-o.y) * CFG.smoothGain);
+      return { x: o.x + (n.x-o.x)*a, y: o.y + (n.y-o.y)*a };
+    });
+    seen[side] = { pts, world: result.worldLandmarks[i] };
+  });
+  hands.Left = seen.Left || null;
+  hands.Right = seen.Right || null;
+}
+
+// World landmarks are 3D, so these tests work at any hand rotation or distance.
+let debug = false, debugText = '';
+
+// A pose is described by distances divided by palm length, so size and rotation don't matter.
+const PAIRS = [[0,4],[0,8],[0,12],[0,16],[0,20],[4,8],[4,12],[4,16],[4,20],[8,12],[12,16],[16,20]];
+const describe = w => PAIRS.map(([a,b]) => dist(w[a], w[b]) / dist(w[0], w[9]));
+const difference = (a, b) => a.reduce((sum, v, i) => sum + Math.abs(v - b[i]), 0) / a.length;
+let template = null, training = null;   // training = { start, samples }
+try { template = JSON.parse(localStorage.getItem('flora-next')); } catch {}
+
+function startTraining() { training = { start: performance.now(), samples: [] }; }
+function train(now) {
+  const t = now - training.start;
+  if (t < 2000) return say(`Get your left hand ready… ${Math.ceil((2000 - t) / 1000)}`);
+  if (hands.Left) training.samples.push(describe(hands.Left.world));
+  if (t < 4000) return say('Hold the pose still. Recording…');
+  const list = training.samples; training = null;
+  if (list.length < 15) return alertText('Left hand not seen. Press T to try again.');
+  const mean = list[0].map((_, i) => list.reduce((s, d) => s + d[i], 0) / list.length);
+  const fingers = mean.slice(1, 5);   // wrist-to-fingertip distances
+  if (fingers.every(d => d > 1.6) || fingers.every(d => d < 1.1))
+    return alertText('Too close to open palm or fist. Press T and try another pose.');
+  template = mean;
+  try { localStorage.setItem('flora-next', JSON.stringify(mean)); } catch {}
+  alertText('Saved. That pose now changes the flower.');
+}
+let holdMessage = 0;
+function alertText(text) { say(text); holdMessage = performance.now() + 2500; }
+function classify(w) {
+  const open = [8,12,16,20].map(tip => dist(w[tip], w[0]) > dist(w[tip-2], w[0]) * CFG.extended);
+  const count = open.filter(Boolean).length;
+  const pinch = dist(w[4], w[8]) / dist(w[0], w[9]);
+  debugText = `pinch ${pinch.toFixed(2)} | fingers ${count}`;
+  // A trained pose replaces the OK sign
+  if (template) {
+    const d = difference(describe(w), template);
+    debugText += ` | match ${d.toFixed(2)}`;
+    if (d < CFG.trainMatch) return 'ok';
+  } else if (pinch < CFG.okPinch && open[1] && open[2] && open[3]) return 'ok';
+  if (count === 0) return 'fist';
+  if (count === 4) return 'open';
+  return null;
+}
+
+let candidate = null, frames = 0, stable = null, okArmed = true, lastSwitch = 0;
+function updateGesture(now) {
+  const raw = hands.Left ? classify(hands.Left.world) : null;
+  frames = raw === candidate ? frames + 1 : 1;
+  candidate = raw;
+  if (frames >= CFG.holdFrames) stable = raw;
+  if (stable === 'fist') scattered = true;
+  if (stable === 'open') scattered = false;
+  if (stable !== 'ok') okArmed = true;          // must release before firing again
+  else if (okArmed && now - lastSwitch > CFG.okCooldown) {
+    okArmed = false; lastSwitch = now;
+    index = (index + 1) % FLOWERS.length;
+    scattered = false; scatter = 0;
+    buildFlower(index);
+  }
+  for (const k of ['fist','open','ok']) $('p-'+k).classList.toggle('on', stable === k);
+  $('p-frame').classList.toggle('on', !!hands.Right);
+}
+
+// ===== 5. FRAME LOOP =====
+const view = { x:W/2, y:H/2, size:150 };
+function placeFlower(dt) {
+  let x = W/2, y = H*.45, size = Math.min(W, H) * .2;
+  const hand = hands.Right;
+  if (hand) {
+    const p = hand.pts, w = hand.world;
+    const palm = [0,5,9,13,17];
+    x = palm.reduce((s,i) => s + p[i].x, 0) / 5;
+    y = palm.reduce((s,i) => s + p[i].y, 0) / 5;
+    const openness = [4,8,12,16,20].reduce((s,i) => s + dist(w[i], w[0]), 0) / 5 / dist(w[0], w[9]);
+    const t = Math.min(1, Math.max(0, (openness - CFG.openMin) / (CFG.openMax - CFG.openMin)));
+    size = dist(p[0], p[9]) * (CFG.sizeMin + t * (CFG.sizeMax - CFG.sizeMin));
+  }
+  const k = 1 - Math.exp(-12 * dt);   // frame-rate independent easing
+  view.x += (x - view.x) * k; view.y += (y - view.y) * k; view.size += (size - view.size) * k;
+  flower.position.set(view.x - W/2, H/2 - view.y, 0);
+  flower.scale.setScalar(view.size);
+}
+
+const BONES = [[0,1,2,3,4],[0,5,6,7,8],[9,10,11,12],[13,14,15,16],[0,17,18,19,20],[5,9,13,17]];
+function drawHands() {
+  g.clearRect(0, 0, W, H);
+  g.strokeStyle = '#ff6fb5'; g.fillStyle = '#ffd0e6'; g.lineWidth = 2.5;
+  for (const hand of Object.values(hands)) {
+    if (!hand) continue;
+    for (const chain of BONES) {
+      g.beginPath();
+      chain.forEach(i => g.lineTo(hand.pts[i].x, hand.pts[i].y));
+      g.stroke();
+    }
+    for (const p of hand.pts) { g.beginPath(); g.arc(p.x, p.y, 4, 0, PI*2); g.fill(); }
+  }
+}
+
+let last = performance.now(), lastVideoTime = -1, fps = 60, statTimer = 0;
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dt = Math.min(.05, (now - last) / 1000);
+  fps += (1000 / Math.max(1, now - last) - fps) * .05;
+  last = now;
+
+  if (video.currentTime !== lastVideoTime) {   // detect only on new camera frames
+    lastVideoTime = video.currentTime;
+    readHands(landmarker.detectForVideo(video, now));
+    if (!training) updateGesture(now);
+    drawHands();
+    const n = !!hands.Left + !!hands.Right;
+    if (training) train(now);
+    else if (now > holdMessage)
+      say(n ? (debug ? debugText : '') : 'No hands found. Hold them up to the camera in good light.');
+    if (now - statTimer > 300) {
+      statTimer = now;
+      $('stats').textContent = `${n} hand${n === 1 ? '' : 's'} · ${Math.round(fps)} FPS`;
+    }
+  }
+  flower.rotation.y += dt * (calm ? .1 : .4);
+  placeFlower(dt);
+  animatePetals(dt);
+  renderer.render(scene, camera);
+}
+
+// ===== 6. SETUP =====
+function resize() {
+  W = innerWidth; H = innerHeight;
+  const dpr = Math.min(devicePixelRatio, 1.5);   // cap for performance
+  overlay.width = W * dpr; overlay.height = H * dpr;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(W, H, false);
+  // Place the camera so that 1 world unit = 1 screen pixel on the z=0 plane
+  camera.aspect = W / H;
+  camera.position.z = H / 2 / Math.tan(camera.fov * PI / 360);
+  camera.far = camera.position.z * 4;
+  camera.updateProjectionMatrix();
+}
+
+async function init() {
+  let step = 'load the libraries. Check your internet connection';
+  try {
+    say('Loading the hand tracking model…');
+    THREE = await import('https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js');
+    const vision = await import(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}/vision_bundle.mjs`);
+    const files = await vision.FilesetResolver.forVisionTasks(
+      `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}/wasm`);
+    const options = delegate => ({ baseOptions:{ modelAssetPath:MODEL, delegate },
+      runningMode:'VIDEO', numHands:2 });
+    landmarker = await vision.HandLandmarker.createFromOptions(files, options('GPU'))
+      .catch(() => vision.HandLandmarker.createFromOptions(files, options('CPU')));
+
+    step = 'start the 3D view. Enable hardware acceleration in your browser';
+    renderer = new THREE.WebGLRenderer({ canvas:$('three'), alpha:true, antialias:true });
+    scene = new THREE.Scene();
+    camera = new THREE.PerspectiveCamera(35, W/H, 1, 10000);
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x665566, 2.2));
+    const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+    sun.position.set(1, 2, 3); scene.add(sun);
+    const rim = new THREE.DirectionalLight(0xff7ac0, 2);   // pink back light
+    rim.position.set(-2, 1, -2); scene.add(rim);
+    resize(); addEventListener('resize', resize);
+    buildFlower(index);
+
+    step = 'open the camera';
+    say('Allow camera access to continue.');
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      video:{ width:{ ideal:1280 }, height:{ ideal:720 }, facingMode:'user' } });
+    await video.play();
+    requestAnimationFrame(loop);
+  } catch (err) {
+    console.error(err);
+    say(err.name === 'NotAllowedError'
+      ? 'Camera access was denied. Allow it from the address bar, then reload.'
+      : err.name === 'NotFoundError' ? 'No camera found. Connect one, then reload.'
+      : `Could not ${step}. Open this page through localhost and reload.`);
+  }
+}
+
+addEventListener('keydown', e => {
+  if (e.key.toLowerCase() === 's') CFG.swapHands = !CFG.swapHands;
+  if (e.key.toLowerCase() === 'd') debug = !debug;
+  if (e.key.toLowerCase() === 't') startTraining();
+});
+$('train').onclick = e => { e.target.blur(); startTraining(); };
+init();
+</script>
+</body>
+</html>
